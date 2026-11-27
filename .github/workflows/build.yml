@@ -2,26 +2,40 @@ name: Build jar
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
+
       - name: Download Forge MDK build files
         run: |
+          set -e
           curl -fL -o mdk.zip https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.11-61.2.4/forge-1.21.11-61.2.4-mdk.zip
           unzip -q mdk.zip -d mdk
-          D=$(dirname "$(find mdk -name build.gradle | head -1)")
+          GRADLE_FILE=$(find mdk -name build.gradle | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "build.gradle not found in MDK archive"
+            exit 1
+          fi
+          D=$(dirname "$GRADLE_FILE")
           cp -r "$D"/build.gradle "$D"/settings.gradle "$D"/gradle.properties "$D"/gradlew "$D"/gradlew.bat "$D"/gradle .
           sed -i 's/^mod_id=.*/mod_id=aisteve/' gradle.properties
           sed -i 's/^mod_group_id=.*/mod_group_id=com.example.aisteve/' gradle.properties
-      - run: chmod +x gradlew
-      - run: ./gradlew build
+
+      - name: Make gradlew executable and build
+        run: |
+          chmod +x gradlew
+          ./gradlew build --stacktrace
+
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: ai-steve-jar
           path: build/libs/*.jar
