@@ -11,6 +11,14 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Download Forge MDK build files
+        run: |
+          curl -fL -o mdk.zip https://maven.minecraftforge.net/net/minecraftforge/forge/1.21.11-61.2.4/forge-1.21.11-61.2.4-mdk.zip
+          unzip -q mdk.zip -d mdk
+          D=$(dirname "$(find mdk -name build.gradle | head -1)")
+          cp -r "$D"/build.gradle "$D"/settings.gradle "$D"/gradle.properties "$D"/gradlew "$D"/gradlew.bat "$D"/gradle .
+          sed -i 's/^mod_id=.*/mod_id=aisteve/' gradle.properties
+          sed -i 's/^mod_group_id=.*/mod_group_id=com.example.aisteve/' gradle.properties
       - run: chmod +x gradlew
       - run: ./gradlew build
       - uses: actions/upload-artifact@v4
