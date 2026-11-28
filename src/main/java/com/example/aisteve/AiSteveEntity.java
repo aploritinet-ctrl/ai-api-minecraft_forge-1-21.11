@@ -62,7 +62,7 @@ public class AiSteveEntity extends PathfinderMob {
     }
 
     private void say(ServerLevel sl, String t) {
-        for (Player p : sl.players()) p.sendSystemMessage(Component.literal("<AI Steve> " + t));
+        for (net.minecraft.server.level.ServerPlayer p : sl.players()) p.sendSystemMessage(Component.literal("<AI Steve> " + t));
     }
 
     @Override
