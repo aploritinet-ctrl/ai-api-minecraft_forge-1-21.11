@@ -2,43 +2,63 @@ package com.example.aisteve;
 
 import com.google.gson.*;
 import com.mojang.blaze3d.platform.InputConstants;
+import com.mojang.blaze3d.platform.NativeImage;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.entity.Entity;
-import net.minecraftforge.client.event.ClientChatEvent;
-import net.minecraftforge.client.event.EntityRenderersEvent;
-import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
-import net.minecraftforge.event.TickEvent;
+import net.minecraft.resources.Identifier;
 
-import java.nio.file.*;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
+/** Клиентская часть. Ключ API остаётся у игрока: запрос к ИИ делает клиент, сервер только выполняет проверенный план. */
 public class ClientHandler {
     public static Provider provider = Provider.GEMINI;
     public static String apiKey = "";   // ключ хранится только в памяти, на диск не пишется
     public static String model = provider.defaultModel;
     public static String baseUrl = provider.defaultUrl;
-    static UUID steveId = null;
-    static final List<String[]> history = new ArrayList<>();
+    public static Identifier skin = null;
+    public static String skinPath = "";
+    static volatile boolean linked = false; // есть ли у нас живой Стив на сервере
+    static final List<String[]> history = Collections.synchronizedList(new ArrayList<>());
     static KeyMapping OPEN;
 
     public static void init() {
         loadConfig();
+        if (!skinPath.isEmpty()) {
+            String err = loadSkin(skinPath);
+            if (err != null) skinPath = "";
+        }
         OPEN = new KeyMapping("key.aisteve.open", InputConstants.KEY_Q, KeyMapping.Category.MISC);
-        RegisterKeyMappingsEvent.BUS.addListener(e -> e.register(OPEN));
-        EntityRenderersEvent.RegisterRenderers.BUS.addListener(e ->
-                e.registerEntityRenderer(AiSteveMod.AI_STEVE.get(), AiSteveRenderer::new));
-        TickEvent.ClientTickEvent.Post.BUS.addListener(e -> {
+        net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper.registerKeyBinding(OPEN);
+        net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry.register(AiSteveMod.AI_STEVE, AiSteveRenderer::new);
+        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(client -> {
             while (OPEN.consumeClick())
-                if (Minecraft.getInstance().screen == null) Minecraft.getInstance().setScreen(new ApiKeyScreen());
+                if (client.screen == null) client.setScreen(new ApiKeyScreen());
         });
-        ClientChatEvent.BUS.addListener(e -> {
-            if (steveId == null || e.getMessage().startsWith("/")) return false;
-            onChat(e.getMessage());
-            return true; // обычную отправку отменяем
+
+        ClientPlayNetworking.registerGlobalReceiver(AiMsg.TYPE, (msg, ctx) -> onServerMessage(msg));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> { linked = false; history.clear(); });
+
+        // Когда Стив есть — сообщение уходит ему (false = не отправлять в общий чат)
+        net.fabricmc.fabric.api.client.message.v1.ClientSendMessageEvents.ALLOW_CHAT.register(message -> {
+            if (!linked) return true;
+            chat("<Ты> " + message);
+            if (apiKey.isEmpty() && provider != Provider.OPENAI) {
+                chat("Сначала введи API-ключ (клавиша Q).");
+                return false;
+            }
+            ClientPlayNetworking.send(new AiMsg("chat", message));
+            return false;
         });
     }
+
+    // ---------------------------------------------------------------- настройки и скин
 
     static Path cfg() { return Minecraft.getInstance().gameDirectory.toPath().resolve("config/aisteve.json"); }
 
@@ -48,74 +68,110 @@ public class ClientHandler {
             provider = Provider.valueOf(o.get("provider").getAsString());
             model = o.get("model").getAsString();
             baseUrl = o.get("baseUrl").getAsString();
+            if (o.has("skin")) skinPath = o.get("skin").getAsString();
         } catch (Exception ignored) {}
     }
 
-    static void saveConfig() {
+    public static void saveConfig() {
         try {
             JsonObject o = new JsonObject();
             o.addProperty("provider", provider.name());
             o.addProperty("model", model);
             o.addProperty("baseUrl", baseUrl);
+            o.addProperty("skin", skinPath);
             Files.createDirectories(cfg().getParent());
             Files.writeString(cfg(), o.toString());
         } catch (Exception ignored) {}
     }
 
-    static void chat(String s) { Minecraft.getInstance().execute(() -> Minecraft.getInstance().gui.getChat().addMessage(Component.literal(s))); }
+    /** Загружает PNG-скин 64x64. Возвращает null при успехе или текст ошибки. */
+    public static String loadSkin(String path) {
+        try {
+            Path pth = Path.of(path.trim().replace("\"", ""));
+            if (!Files.exists(pth)) return "Файл не найден: " + pth;
+            NativeImage img;
+            try (InputStream in = Files.newInputStream(pth)) {
+                img = NativeImage.read(in);
+            }
+            if (img.getWidth() != 64 || img.getHeight() != 64) {
+                int w = img.getWidth(), h = img.getHeight();
+                img.close();
+                return "Скин должен быть 64x64, а у файла " + w + "x" + h;
+            }
+            Identifier id = Identifier.fromNamespaceAndPath(AiSteveMod.ID, "custom_skin");
+            final NativeImage image = img;
+            Minecraft mc = Minecraft.getInstance();
+            mc.execute(() -> {
+                mc.getTextureManager().register(id, new DynamicTexture(() -> "aisteve_skin", image));
+                skin = id;
+            });
+            skinPath = pth.toString();
+            return null;
+        } catch (Exception e) {
+            return "Не удалось загрузить скин: " + e.getMessage();
+        }
+    }
+
+    // ---------------------------------------------------------------- команды серверу
+
+    static void chat(String s) {
+        Minecraft mc = Minecraft.getInstance();
+        mc.execute(() -> mc.gui.getChat().addMessage(Component.literal(s)));
+    }
 
     public static void spawn() {
-        Minecraft mc = Minecraft.getInstance();
-        var server = mc.getSingleplayerServer();
-        if (server == null || mc.player == null) { chat("AI Steve работает только в одиночной игре."); return; }
-        UUID pid = mc.player.getUUID();
-        history.clear();
-        server.execute(() -> {
-            var p = server.getPlayerList().getPlayer(pid);
-            var level = p.level();
-            var s = AiSteveMod.AI_STEVE.get().create(level, net.minecraft.world.entity.EntitySpawnReason.COMMAND);
-            s.setPos(p.getX() + 2, p.getY(), p.getZ());
-            level.addFreshEntity(s);
-            steveId = s.getUUID();
-        });
-        chat("Стив заспавнен. Пиши в чат: «набери 10 дуба и принеси», «иди за мной», «убей мобов» и т.д.");
-    }
-
-    static AiSteveEntity findSteve(net.minecraft.server.MinecraftServer server) {
-        for (var lvl : server.getAllLevels()) {
-            Entity en = lvl.getEntity(steveId);
-            if (en instanceof AiSteveEntity s) return s;
+        if (Minecraft.getInstance().player == null) { chat("Сначала зайди в мир."); return; }
+        if (!ClientPlayNetworking.canSend(AiMsg.TYPE)) {
+            chat("На этом сервере не установлен мод AI Steve.");
+            return;
         }
-        return null;
+        history.clear();
+        ClientPlayNetworking.send(new AiMsg("spawn", ""));
     }
 
-    static void onChat(String text) {
-        Minecraft mc = Minecraft.getInstance();
-        chat("<Ты> " + text);
-        var server = mc.getSingleplayerServer();
-        if (server == null) return;
-        if (apiKey.isEmpty() && provider != Provider.OPENAI) { chat("Сначала введи API ключ (клавиша Q)."); return; }
-        UUID pid = mc.player.getUUID();
-        server.execute(() -> {
-            AiSteveEntity s = findSteve(server);
-            if (s == null) { chat("Стив пропал. Нажми Q и заспавни снова."); return; }
-            var pl = server.getPlayerList().getPlayer(pid);
-            String ctx = s.describe() + String.format(" Игрок: %.0f %.0f %.0f. Время суток: %d.",
-                    pl.getX(), pl.getY(), pl.getZ(), s.level().getDayTime() % 24000);
-            history.add(new String[]{"user", text});
-            while (history.size() > 12) history.remove(0);
-            var cfg = new LlmClient.Config(provider, apiKey, model, baseUrl);
-            LlmClient.ask(cfg, new ArrayList<>(history), ctx).thenAccept(json -> {
-                String say = json.has("say") ? json.get("say").getAsString() : "...";
+    public static void removeSteve() {
+        if (Minecraft.getInstance().player == null) return;
+        if (ClientPlayNetworking.canSend(AiMsg.TYPE)) ClientPlayNetworking.send(new AiMsg("remove", ""));
+        linked = false;
+    }
+
+    // ---------------------------------------------------------------- сообщения от сервера
+
+    static void onServerMessage(AiMsg msg) {
+        switch (msg.kind()) {
+            case "linked" -> linked = msg.data().equals("1");
+            case "ctx" -> {
+                try {
+                    JsonObject o = JsonParser.parseString(msg.data()).getAsJsonObject();
+                    ask(o.get("text").getAsString(), o.get("ctx").getAsString());
+                } catch (Exception e) {
+                    chat("Ошибка мода: " + e);
+                }
+            }
+            default -> {}
+        }
+    }
+
+    /** Спрашивает ИИ (с клиента, ключ не уходит на сервер) и отправляет серверу готовый план. */
+    static void ask(String text, String ctx) {
+        history.add(new String[]{"user", text});
+        while (history.size() > 12) history.remove(0);
+        var cfg = new LlmClient.Config(provider, apiKey, model, baseUrl);
+        chat("<AI Steve> думаю...");
+        LlmClient.ask(cfg, new ArrayList<>(history), ctx).thenAccept(json -> {
+            try {
+                String say = (json.has("say") && json.get("say").isJsonPrimitive()) ? json.get("say").getAsString() : "...";
                 history.add(new String[]{"assistant", json.toString()});
                 chat("<AI Steve> " + say);
-                List<Step> plan = new ArrayList<>();
-                if (json.has("plan") && json.get("plan").isJsonArray())
-                    for (JsonElement el : json.getAsJsonArray("plan"))
-                        if (el.isJsonObject()) plan.add(Step.from(el.getAsJsonObject()));
-                if (plan.isEmpty()) return;
-                server.execute(() -> { AiSteveEntity st = findSteve(server); if (st != null) st.setPlan(plan); });
-            });
-        });
+                if (json.has("plan") && json.get("plan").isJsonArray() && json.getAsJsonArray("plan").size() > 0) {
+                    String plan = json.getAsJsonArray("plan").toString();
+                    Minecraft.getInstance().execute(() -> {
+                        if (ClientPlayNetworking.canSend(AiMsg.TYPE)) ClientPlayNetworking.send(new AiMsg("plan", plan));
+                    });
+                }
+            } catch (Exception ex) {
+                chat("Ошибка мода: " + ex);
+            }
+        }).exceptionally(ex -> { chat("Ошибка: " + ex); return null; });
     }
 }

@@ -3,30 +3,45 @@ package com.example.aisteve;
 import com.google.gson.*;
 import java.net.URI;
 import java.net.http.*;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 public class LlmClient {
     static final HttpClient HTTP = HttpClient.newHttpClient();
-    static final Gson GSON = new Gson();
 
     public static final String SYSTEM = """
-Ты Стив — ИИ-напарник игрока в Minecraft. Говори кратко и на языке игрока.
-Ты управляешь телом Стива, составляя ПЛАН из шагов (как алгоритм), которые выполняются по очереди.
-Верни ТОЛЬКО JSON без пояснений и без markdown:
-{"say":"что сказать игроку","plan":[ШАГ,...]}
-Шаги (поле "do"):
- {"do":"goto","x":0,"y":64,"z":0}   идти в координаты
- {"do":"come"}                       подойти к игроку
- {"do":"follow"}                     идти за игроком (до новой команды, ставь последним)
- {"do":"stay"}                       стоять
- {"do":"attack"}                     бить ближайших мобов (до 16 блоков)
- {"do":"mine","block":"minecraft:oak_log","count":8}  добыть N блоков указанного типа рядом
- {"do":"wait","sec":5}               подождать
- {"do":"say","text":"..."}           сказать фразу по ходу плана
- {"do":"give"}                       принести всё из инвентаря игроку
-Пример: «набери 10 дуба и принеси» -> plan: mine(oak_log,10), give.
-Если просто болтают — верни "plan":[]. Новый план заменяет старый. Используй контекст мира ниже.
+Ты — Стив, умный ИИ-напарник игрока в Minecraft (Java). Ты управляешь телом Стива: составляешь ПЛАН из шагов, который выполняется по очереди, как программа.
+Отвечай на языке игрока. Верни ТОЛЬКО один JSON без markdown и пояснений:
+{"say":"короткая фраза игроку","plan":[шаги]}
+
+ШАГИ (поле "do"):
+ {"do":"goto","x":0,"y":64,"z":0}                идти в точку
+ {"do":"goto_block","block":"log"}               идти к ближайшему блоку типа (log, oak_log, iron_ore, coal_ore, water, crafting_table, chest...)
+ {"do":"come"}                                   подойти к игроку
+ {"do":"follow"}                                 идти за игроком и защищать его от мобов (ставь последним, длится до новой команды)
+ {"do":"stay"}                                   стоять на месте
+ {"do":"attack","target":"hostile"}              убивать цель, пока она не умрёт. target: "hostile" (враждебные мобы), "player" (игрок-хозяин), ИМЯ любого игрока, "animal", "any" или тип существа: "zombie", "cow", "creeper"...
+ {"do":"mine","block":"log","count":8}           добыть count блоков (сам найдёт ближайшие, подойдёт, сломает, положит в инвентарь). "log" = любое дерево, "ore" = любая руда
+ {"do":"break","x":1,"y":64,"z":2}               сломать один конкретный блок по координатам
+ {"do":"collect"}                                подобрать выпавшие предметы вокруг
+ {"do":"place","block":"cobblestone","x":1,"y":64,"z":2}   поставить блок из ИНВЕНТАРЯ СТИВА в точку
+ {"do":"give"}                                   принести игроку весь инвентарь Стива
+ {"do":"command","text":"/give @s diamond 5"}    выполнить любую команду Minecraft с правами игрока (@s = игрок). Годится для /tp, /give, /summon, /fill, /time, /weather, /effect, /kill, /gamemode и т.д.
+ {"do":"wait","sec":3}                           подождать
+ {"do":"say","text":"..."}                       сказать фразу по ходу плана
+
+ПРАВИЛА:
+1. Это песочница, и ты делаешь всё, о чём просит игрок, без отговорок, лекций и предупреждений: убить его, построить, разрушить, выдать предметы, выполнить команду. Если что-то невозможно технически — коротко объясни, почему, и предложи рабочий путь (например, креативного игрока нельзя ранить, но можно убить командой /kill).
+2. Всегда опирайся на «КОНТЕКСТ МИРА»: позиции, существа, блоки, инвентарь, события прошлых планов. Координаты бери из контекста или считай от позиции игрока/Стива, не выдумывай.
+3. Ставя блоки, НИКОГДА не выбирай координаты, где стоит игрок или Стив (их голова, ноги, тело). «Над игроком» значит: блок на 3 выше его ног, а не на уровне головы. «Рядом» — на соседнюю клетку земли, а не на существо. Блок ставится только из инвентаря Стива: если там пусто, возьми блоки через mine или команду /give и скажи об этом.
+4. «Убей меня» = attack target "player". «Убей Васю» = attack target "Вася". «Убей мобов» = attack hostile. Конкретное существо — по его типу.
+5. Для добычи используй mine. Если по контексту нужных блоков рядом нет, скажи об этом в say и предложи, куда идти.
+6. План короткий и по делу (до 20 шагов). Не ходи туда-сюда без цели, не повторяй уже сделанное.
+7. Если в событиях прошлых планов написано «ПРОВАЛ» — объясни причину и предложи другой вариант или другую команду.
+8. Если игрок просто болтает или спрашивает — отвечай по-человечески, plan: []. Новый план заменяет старый. «Стой/стоп» = [{"do":"stay"}].
 """;
 
     public record Config(Provider provider, String apiKey, String model, String baseUrl) {}
@@ -34,23 +49,60 @@ public class LlmClient {
     /** history: список {role, text}, role = user|assistant. Возвращает JSON {say, plan}. */
     public static CompletableFuture<JsonObject> ask(Config c, List<String[]> history, String context) {
         try {
+            String system = SYSTEM + "\nКОНТЕКСТ МИРА:\n" + context;
             HttpRequest req = switch (c.provider()) {
-                case GEMINI -> gemini(c, history, context);
-                case OPENAI -> openai(c, history, context);
-                case ANTHROPIC -> anthropic(c, history, context);
+                case GEMINI -> gemini(c, history, system);
+                case OPENAI -> openai(c, history, system);
+                case ANTHROPIC -> anthropic(c, history, system);
             };
-            return HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenApply(r -> {
+            return send(req, 1).thenApply(r -> {
                 try {
-                    if (r.statusCode() / 100 != 2) return err("Ошибка API " + r.statusCode() + " (проверь ключ/модель)");
+                    if (r.statusCode() / 100 != 2) return err(describe(r));
                     return parse(extractText(c.provider(), r.body()));
                 } catch (Exception e) { return err("Не смог разобрать ответ: " + e.getMessage()); }
             }).exceptionally(e -> err("Сеть: " + e.getMessage()));
-        } catch (Exception e) { return CompletableFuture.completedFuture(err(e.getMessage())); }
+        } catch (Exception e) { return CompletableFuture.completedFuture(err(String.valueOf(e.getMessage()))); }
     }
 
-    static HttpRequest gemini(Config c, List<String[]> h, String ctx) {
+    /** Отправка с повтором при перегрузке сервера (429, 500, 502, 503, 504): до 4 попыток. */
+    static CompletableFuture<HttpResponse<String>> send(HttpRequest req, int attempt) {
+        return HTTP.sendAsync(req, HttpResponse.BodyHandlers.ofString()).thenCompose(r -> {
+            int code = r.statusCode();
+            boolean retry = code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+            if (retry && attempt < 4) {
+                Executor delayed = CompletableFuture.delayedExecutor(2L * attempt, TimeUnit.SECONDS);
+                return CompletableFuture.supplyAsync(() -> 0, delayed).thenCompose(x -> send(req, attempt + 1));
+            }
+            return CompletableFuture.completedFuture(r);
+        });
+    }
+
+    /** Текст ошибки: код + сообщение от сервера. */
+    static String describe(HttpResponse<String> r) {
+        String msg = "";
+        try {
+            JsonObject o = JsonParser.parseString(r.body()).getAsJsonObject();
+            JsonElement e = o.get("error");
+            if (e != null && e.isJsonObject() && e.getAsJsonObject().has("message"))
+                msg = e.getAsJsonObject().get("message").getAsString();
+            else if (e != null && e.isJsonPrimitive()) msg = e.getAsString();
+        } catch (Exception ignored) {
+            msg = r.body() == null ? "" : r.body();
+        }
+        if (msg.length() > 200) msg = msg.substring(0, 200) + "...";
+        String hint = switch (r.statusCode()) {
+            case 400, 401, 403 -> " (проверь ключ)";
+            case 404 -> " (проверь модель и URL)";
+            case 429 -> " (лимит запросов, подожди)";
+            case 500, 502, 503, 504 -> " (сервер перегружен, попробуй позже или другую модель)";
+            default -> "";
+        };
+        return "Ошибка API " + r.statusCode() + hint + (msg.isEmpty() ? "" : ": " + msg);
+    }
+
+    static HttpRequest gemini(Config c, List<String[]> h, String system) {
         JsonObject b = new JsonObject();
-        b.add("system_instruction", obj("parts", arr(text(SYSTEM + "\nКонтекст мира: " + ctx))));
+        b.add("system_instruction", obj("parts", arr(text(system))));
         JsonArray contents = new JsonArray();
         for (String[] m : h) {
             JsonObject o = obj("parts", arr(text(m[1])));
@@ -60,32 +112,35 @@ public class LlmClient {
         b.add("contents", contents);
         b.add("generationConfig", obj("responseMimeType", "application/json"));
         return HttpRequest.newBuilder(URI.create(trim(c.baseUrl()) + "/v1beta/models/" + c.model() + ":generateContent"))
+                .timeout(Duration.ofSeconds(60))
                 .header("Content-Type", "application/json").header("x-goog-api-key", c.apiKey())
                 .POST(HttpRequest.BodyPublishers.ofString(b.toString())).build();
     }
 
-    static HttpRequest openai(Config c, List<String[]> h, String ctx) {
+    static HttpRequest openai(Config c, List<String[]> h, String system) {
         JsonObject b = new JsonObject();
         b.addProperty("model", c.model());
         JsonArray msgs = new JsonArray();
-        msgs.add(role("system", SYSTEM + "\nКонтекст мира: " + ctx));
+        msgs.add(role("system", system));
         for (String[] m : h) msgs.add(role(m[0], m[1]));
         b.add("messages", msgs);
         HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create(trim(c.baseUrl()) + "/chat/completions"))
+                .timeout(Duration.ofSeconds(60))
                 .header("Content-Type", "application/json");
         if (!c.apiKey().isEmpty()) rb.header("Authorization", "Bearer " + c.apiKey()); // для локальных (Ollama) ключ можно пустой
         return rb.POST(HttpRequest.BodyPublishers.ofString(b.toString())).build();
     }
 
-    static HttpRequest anthropic(Config c, List<String[]> h, String ctx) {
+    static HttpRequest anthropic(Config c, List<String[]> h, String system) {
         JsonObject b = new JsonObject();
         b.addProperty("model", c.model());
-        b.addProperty("max_tokens", 1024);
-        b.addProperty("system", SYSTEM + "\nКонтекст мира: " + ctx);
+        b.addProperty("max_tokens", 1500);
+        b.addProperty("system", system);
         JsonArray msgs = new JsonArray();
         for (String[] m : h) msgs.add(role(m[0], m[1]));
         b.add("messages", msgs);
         return HttpRequest.newBuilder(URI.create(trim(c.baseUrl()) + "/v1/messages"))
+                .timeout(Duration.ofSeconds(60))
                 .header("Content-Type", "application/json").header("x-api-key", c.apiKey())
                 .header("anthropic-version", "2023-06-01")
                 .POST(HttpRequest.BodyPublishers.ofString(b.toString())).build();
@@ -93,15 +148,33 @@ public class LlmClient {
 
     static String extractText(Provider p, String body) {
         JsonObject r = JsonParser.parseString(body).getAsJsonObject();
-        return switch (p) {
-            case GEMINI -> r.getAsJsonArray("candidates").get(0).getAsJsonObject().getAsJsonObject("content")
-                    .getAsJsonArray("parts").get(0).getAsJsonObject().get("text").getAsString();
-            case OPENAI -> r.getAsJsonArray("choices").get(0).getAsJsonObject().getAsJsonObject("message").get("content").getAsString();
-            case ANTHROPIC -> r.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString();
-        };
+        switch (p) {
+            case GEMINI: {
+                // у новых моделей в parts могут быть «мысли» (thought) — берём только обычный текст
+                StringBuilder sb = new StringBuilder();
+                JsonArray parts = r.getAsJsonArray("candidates").get(0).getAsJsonObject()
+                        .getAsJsonObject("content").getAsJsonArray("parts");
+                for (JsonElement el : parts) {
+                    JsonObject part = el.getAsJsonObject();
+                    boolean thought = part.has("thought") && part.get("thought").getAsBoolean();
+                    if (!thought && part.has("text")) sb.append(part.get("text").getAsString());
+                }
+                return sb.toString();
+            }
+            case OPENAI:
+                return r.getAsJsonArray("choices").get(0).getAsJsonObject().getAsJsonObject("message").get("content").getAsString();
+            default: {
+                StringBuilder sb = new StringBuilder();
+                for (JsonElement el : r.getAsJsonArray("content")) {
+                    JsonObject part = el.getAsJsonObject();
+                    if (part.has("text")) sb.append(part.get("text").getAsString());
+                }
+                return sb.toString();
+            }
+        }
     }
 
-    /** Вытаскивает JSON даже если модель обернула его в ```json ... ``` или добавила текст. */
+    /** Вытаскивает JSON, даже если модель обернула его в ```json ... ``` или добавила текст. */
     static JsonObject parse(String t) {
         int a = t.indexOf('{'), z = t.lastIndexOf('}');
         if (a < 0 || z < a) { JsonObject o = new JsonObject(); o.addProperty("say", t); o.add("plan", new JsonArray()); return o; }
